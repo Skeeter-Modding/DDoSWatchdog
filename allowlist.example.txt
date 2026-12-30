@@ -1,0 +1,12 @@
+# Copy this file to allowlist.txt (next to the DDoSWatchdog executable) and
+# list addresses that must NEVER be auto-blocked: one IP or CIDR per line.
+# Lines starting with # are comments. The file is re-read every 30 seconds,
+# so edits take effect without restarting.
+#
+# Loopback, private/LAN, link-local, multicast, reserved ranges, this
+# machine's own addresses, its default gateways, and its DNS servers are
+# already allowlisted automatically - you do not need to list them here.
+# Use this file for public servers you depend on, e.g. game/CDN servers:
+#
+# 203.0.113.10          # example game server (single IP)
+# 198.51.100.0/24       # example provider range (CIDR)
