@@ -90,7 +90,7 @@ dotnet run
 ### Attack Response
 When DDoS indicators are detected:
 1. **Status Changes**: Status badge turns orange/red with "UNDER ATTACK"
-2. **Automatic Blocking**: Abusive IPs are blocked via Windows Firewall (if enabled)
+2. **Automatic Blocking**: Abusive IPs are blocked via Windows Firewall (if enabled), subject to the safeguards in [Auto-block safety](#auto-block-safety) below
 3. **Defensive Mode**: After 3 consecutive seconds of alerts, defensive mode activates
 4. **Notifications**: System tray notifications alert you to security events
 
@@ -100,7 +100,8 @@ When DDoS indicators are detected:
   - Show: Restore main window
   - Start/Stop Monitoring: Control packet capture
   - Toggle Defensive Mode: Manual defensive mode control
-  - Exit: Close application
+  - Unblock all auto-blocked IPs: Remove every current auto-block rule immediately
+  - Exit: Close application (also removes all auto-block rules)
 
 ## Configuration
 
@@ -114,6 +115,8 @@ private const int SYN_RATIO_THRESHOLD = 80;        // SYN flood % threshold
 private const int UDP_FLOOD_PPS = 15000;           // UDP packets/sec
 private const int ICMP_FLOOD_PPS = 2000;           // ICMP packets/sec
 private const int SINGLE_SRC_PPS_THRESHOLD = 3000; // Single IP packets/sec
+private const int AUTO_BLOCK_SUSTAINED_WINDOWS = 3; // Consecutive 1s windows over threshold before blocking
+private const int AUTO_BLOCK_EXPIRY_MINUTES = 15;  // Auto-block lifetime before automatic removal
 ```
 
 ### Startup Options
@@ -140,8 +143,43 @@ For elevated startup without UAC prompts, the application can create a scheduled
 
 ### Firewall Rules
 The application creates Windows Firewall rules with the naming convention:
-- `DDoSWatchdog_Block_{IP}` - For blocked IP addresses
+- `DDoSWatchdog_Block_{IP}` - For blocked IP addresses (IPv6 colons become `_`)
 - `DDoSWatchdog_Defense_{PORT}` - For defensive mode port blocks
+
+### Auto-block safety
+
+Auto-block (off by default) is deliberately hard to trigger and self-cleaning:
+
+- **Allowlist — never blocked:** loopback, private (RFC 1918), CGNAT, link-local,
+  multicast, broadcast, and reserved/documentation/benchmarking ranges; IPv6
+  unique-local/link-local/multicast; this machine's own addresses; its default
+  gateways and DNS servers (refreshed automatically); and anything listed in
+  `allowlist.txt` next to the executable (one IP or CIDR per line, `#` comments —
+  see `allowlist.example.txt`). Put game/CDN servers you depend on in there.
+- **Inbound-only evidence:** only packets addressed to one of this host's own
+  unicast addresses count toward per-source rates. Outbound traffic and
+  third-party traffic seen on the wire never make a source a "top talker", so a
+  fast download does not get its server banned.
+- **Sustained threshold:** a source must reach `SINGLE_SRC_PPS_THRESHOLD`
+  (3,000 pps) in 3 consecutive 1-second windows before it is blocked. A
+  one-second spike is never enough.
+- **Expiry:** every block is deleted automatically after 15 minutes
+  (`AUTO_BLOCK_EXPIRY_MINUTES`) by a cleanup timer. Blocks are also removed when
+  the application exits, and stale `DDoSWatchdog_Block_*` rules left by older
+  versions or a crash are swept on startup. No auto-block is permanent.
+- **No duplicates:** one firewall rule per IP; re-triggering while blocked does
+  not stack rules or extend the expiry. A pre-existing rule for the IP is
+  adopted into the expiry tracker instead of duplicated.
+- **Unblock path:** the "Unblock all auto-blocked IPs" button (main window) or
+  tray-menu item removes all current auto-block rules immediately. To keep an
+  address from being blocked again, add it to `allowlist.txt`.
+
+> **Spoofing caveat:** UDP/ICMP/SYN source addresses can be spoofed, so no
+> host-based auto-block can prove a source really sent the traffic. The
+> allowlist, sustained threshold, and 15-minute expiry limit the damage a
+> spoofed flood can do (it cannot get your gateway/DNS/LAN banned, and any
+> third-party block lifts itself), but treat auto-block as a last resort and
+> prefer upstream/provider filtering for real attacks.
 
 ### Permissions
 - **Administrator rights**: Required for Windows Firewall integration

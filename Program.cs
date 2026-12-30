@@ -11,6 +11,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.IO;
 using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
@@ -49,6 +52,7 @@ public class WatchdogForm : Form
     private CheckBox chkAlwaysOn = new CheckBox(){ Text = "🔄 Always-On mode", Width = 160, Height = 20 };
     private CheckBox chkElevatedAtStartup = new CheckBox(){ Text = "🔑 Run as Administrator", Width = 200, Height = 20 };
     private Button btnApplyElevated = new Button(){ Text = "Apply", Width = 80, Height = 25 };
+    private Button unblockAllBtn = new Button(){ Text = "Unblock all auto-blocked IPs", Width = 190, Height = 35 };
 
     private Label statusBadge = new Label(){ 
         AutoSize = false, 
@@ -70,7 +74,7 @@ public class WatchdogForm : Form
     // Tray
     private NotifyIcon tray = new NotifyIcon();
     private ContextMenuStrip trayMenu = new ContextMenuStrip();
-    private ToolStripMenuItem? mStart, mStop, mToggleDefense, mShow, mExit;
+    private ToolStripMenuItem? mStart, mStop, mToggleDefense, mShow, mExit, mUnblockAll;
     private bool exitRequested = false;
 
     // --- Capture / state ---
@@ -100,6 +104,27 @@ public class WatchdogForm : Form
     private const int ICMP_FLOOD_PPS = 2000;           // ICMP packets/sec
     private const int SINGLE_SRC_PPS_THRESHOLD = 3000; // from one IP in last second
 
+    // --- Auto-block safety (see README "Auto-block safety") ---
+    // A source is only blocked after reaching SINGLE_SRC_PPS_THRESHOLD with
+    // inbound-to-this-host traffic in this many consecutive 1-second windows,
+    // and every block expires automatically. Allowlisted addresses (private /
+    // loopback / link-local / multicast / reserved ranges, this machine's own
+    // addresses, default gateways, DNS servers, and allowlist.txt entries) are
+    // never auto-blocked.
+    private const int AUTO_BLOCK_SUSTAINED_WINDOWS = 3;
+    private const int AUTO_BLOCK_EXPIRY_MINUTES = 15;
+
+    // Consecutive over-threshold windows per source (UI thread only).
+    private readonly Dictionary<string,int> sustainedOverThreshold = new();
+    // Currently auto-blocked IP -> UTC expiry. Presence also de-duplicates
+    // rule creation: one firewall rule per IP, never stacked duplicates.
+    private readonly ConcurrentDictionary<string,DateTime> blockedUntilUtc = new();
+    // Snapshots swapped atomically; read from the capture thread in OnPacket.
+    private volatile HashSet<string> ownAddresses = new();
+    private volatile HashSet<string> infrastructureAddresses = new();
+    private volatile List<(IPAddress Network, int PrefixLength)> userAllowlist = new();
+    private readonly System.Windows.Forms.Timer blockExpiryTimer = new() { Interval = 30000 };
+
     // Defensive Mode
     private bool defensiveMode = false;
     private int consecutiveAlertSeconds = 0;
@@ -122,6 +147,7 @@ public class WatchdogForm : Form
         ApplyModernButtonStyle(startBtn, System.Drawing.Color.FromArgb(0, 120, 215)); // Windows blue
         ApplyModernButtonStyle(stopBtn, System.Drawing.Color.FromArgb(196, 43, 28)); // Windows red
         ApplyModernButtonStyle(btnApplyElevated, System.Drawing.Color.FromArgb(107, 105, 214)); // Purple accent
+        ApplyModernButtonStyle(unblockAllBtn, System.Drawing.Color.FromArgb(16, 124, 16));
         
         // Enhanced checkbox styling
         ApplyModernCheckboxStyle(autoBlock);
@@ -153,13 +179,20 @@ public class WatchdogForm : Form
         chkAlwaysOn.CheckedChanged += (_,__) => SaveSetting("AlwaysOn", chkAlwaysOn.Checked ? "1" : "0");
         chkElevatedAtStartup.CheckedChanged += (_,__) => SaveSetting("ElevatedAtStartup", chkElevatedAtStartup.Checked ? "1" : "0");
         btnApplyElevated.Click += (_,__) => ApplyElevatedStartup(chkElevatedAtStartup.Checked);
+        unblockAllBtn.Click += (_,__) => UnblockAllBlocks("manual unblock");
         FormClosing += OnFormClosing;
 
         uiTimer.Tick += (_,__) => UpdateUi();
         defModeTimer.Tick += (_,__) => TickDefensiveMode();
         alwaysOnTimer.Tick += (_,__) => AlwaysOnMaintain();
+        blockExpiryTimer.Tick += (_,__) => CleanupExpiredBlocks();
         defModeTimer.Start();
         alwaysOnTimer.Start();
+        blockExpiryTimer.Start();
+        RefreshAllowlists();
+        // Remove permanent DDoSWatchdog_Block_* rules left by older versions
+        // (or by a crash) so no block can outlive this process unnoticed.
+        Task.Run(() => CleanupStaleBlockRules());
     }
 
     private void ApplyModernButtonStyle(Button btn, System.Drawing.Color accentColor)
@@ -290,8 +323,12 @@ public class WatchdogForm : Form
         optionsGroup.Controls.Add(chkAutoStart);
         optionsGroup.Controls.Add(btnApplyElevated);
 
+        unblockAllBtn.Location = new System.Drawing.Point(760, 25);
+        unblockAllBtn.Size = new System.Drawing.Size(190, 35);
+
         panel.Controls.Add(interfaceGroup);
         panel.Controls.Add(statusBadge);
+        panel.Controls.Add(unblockAllBtn);
         panel.Controls.Add(optionsGroup);
         return panel;
     }
@@ -394,8 +431,9 @@ public class WatchdogForm : Form
         mStart = new ToolStripMenuItem("Start Monitoring", null, (_,__) => StartCapture());
         mStop = new ToolStripMenuItem("Stop", null, (_,__) => StopCapture());
         mToggleDefense = new ToolStripMenuItem("Toggle Defensive Mode", null, (_,__) => { if (defensiveMode) ExitDefensiveMode(); else EnterDefensiveMode(60); });
+        mUnblockAll = new ToolStripMenuItem("Unblock all auto-blocked IPs", null, (_,__) => UnblockAllBlocks("manual unblock"));
         mExit = new ToolStripMenuItem("Exit", null, (_,__) => { exitRequested = true; tray.Visible = false; Close(); });
-        trayMenu.Items.AddRange(new ToolStripItem[]{ mShow, new ToolStripSeparator(), mStart, mStop, mToggleDefense, new ToolStripSeparator(), mExit });
+        trayMenu.Items.AddRange(new ToolStripItem[]{ mShow, new ToolStripSeparator(), mStart, mStop, mToggleDefense, mUnblockAll!, new ToolStripSeparator(), mExit });
         tray.ContextMenuStrip = trayMenu;
         tray.Text = "DDoS Watchdog";
         tray.DoubleClick += (_,__) => ShowFromTray();
@@ -421,6 +459,9 @@ public class WatchdogForm : Form
         }
         else
         {
+            // Blocks expire via blockExpiryTimer while running; on exit remove
+            // them all so no auto-block rule is left behind permanently.
+            UnblockAllBlocks("application exiting");
             StopCapture();
         }
     }
@@ -473,6 +514,7 @@ public class WatchdogForm : Form
         if (device != null) return;
         if (ifaceCombo.SelectedItem is not DevWrapper wrap) { MessageBox.Show("Pick an interface first."); return; }
 
+        RefreshAllowlists();
         device = wrap.Device;
         device.OnPacketArrival += OnPacket;
         device.Open();
@@ -521,7 +563,18 @@ public class WatchdogForm : Form
             Interlocked.Add(ref bytesThisSecond, ip.TotalLength);
             Interlocked.Increment(ref packetsThisSecond);
 
-            var src = ip.SourceAddress.ToString();
+            // Inbound-only evidence: only packets addressed TO one of this
+            // host's own unicast addresses count toward per-source rates (and
+            // therefore toward alerts/auto-block). Outbound traffic (source =
+            // this host) and third-party/broadcast traffic seen on the wire
+            // never make a "top talker" out of a download server or router.
+            // If our own addresses are unknown, fail safe: count nothing.
+            var own = ownAddresses;
+            if (own.Count == 0) return;
+            if (!own.Contains(NormalizeAddress(ip.DestinationAddress))) return;
+            if (own.Contains(NormalizeAddress(ip.SourceAddress))) return;
+
+            var src = NormalizeAddress(ip.SourceAddress);
             srcCount1s.AddOrUpdate(src, 1, (_,v)=>v+1);
             srcCount10s.AddOrUpdate(src, 1, (_,v)=>v+1);
 
@@ -595,15 +648,6 @@ public class WatchdogForm : Form
             }
             Log("⚠️ DDoS indicators: " + string.Join("; ", alerts));
 
-            if (autoBlock.Checked)
-            {
-                foreach (var kv in topTalkers)
-                {
-                    if (kv.Value >= SINGLE_SRC_PPS_THRESHOLD)
-                        TryFirewallBlock(kv.Key);
-                }
-            }
-
             if (!defensiveMode && consecutiveAlertSeconds >= 3)
                 EnterDefensiveMode(60); // 60s window (tunable)
         }
@@ -612,6 +656,46 @@ public class WatchdogForm : Form
             consecutiveAlertSeconds = Math.Max(0, consecutiveAlertSeconds - 1);
             tray.Text = "DDoS Watchdog – Monitoring";
             if (!defensiveMode) SetStatus("MONITORING", System.Drawing.Color.SteelBlue);
+        }
+
+        // Sustained-threshold auto-block: a source must reach the single-source
+        // threshold with inbound traffic in AUTO_BLOCK_SUSTAINED_WINDOWS
+        // consecutive 1-second windows before it is blocked. A one-second spike
+        // (or a fast legitimate flow) is never enough. Allowlisted and
+        // already-blocked sources are skipped inside TryFirewallBlock.
+        if (autoBlock.Checked)
+        {
+            var overThisWindow = new HashSet<string>();
+            foreach (var kv in srcCount1s)
+            {
+                if (kv.Value < SINGLE_SRC_PPS_THRESHOLD) continue;
+                // Allowlisted / already-blocked sources never build a streak
+                // (TryFirewallBlock re-checks both as defense in depth).
+                if (IPAddress.TryParse(kv.Key, out var candidate) && IsAllowlisted(candidate)) continue;
+                if (blockedUntilUtc.TryGetValue(kv.Key, out var until) && until > DateTime.UtcNow) continue;
+                overThisWindow.Add(kv.Key);
+                sustainedOverThreshold.TryGetValue(kv.Key, out var windows);
+                windows++;
+                if (windows >= AUTO_BLOCK_SUSTAINED_WINDOWS)
+                {
+                    sustainedOverThreshold.Remove(kv.Key);
+                    TryFirewallBlock(kv.Key);
+                }
+                else
+                {
+                    sustainedOverThreshold[kv.Key] = windows;
+                }
+            }
+            // Any source not over threshold this window loses its streak.
+            foreach (var key in sustainedOverThreshold.Keys.ToList())
+            {
+                if (!overThisWindow.Contains(key))
+                    sustainedOverThreshold.Remove(key);
+            }
+        }
+        else
+        {
+            sustainedOverThreshold.Clear();
         }
 
         // Decay/clear 1s windows
@@ -694,12 +778,295 @@ public class WatchdogForm : Form
         }
     }
 
+    private static string NormalizeAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        return address.ToString();
+    }
+
+    private static string BlockRuleName(string ip) =>
+        "DDoSWatchdog_Block_" + ip.Replace(':', '_');
+
+    // Refresh own/infrastructure address snapshots and the optional user
+    // allowlist (allowlist.txt next to the executable, one IP or CIDR per
+    // line, '#' comments). Called on startup, before capture, and on the
+    // expiry-timer tick so DHCP/gateway/DNS changes are picked up.
+    private void RefreshAllowlists()
+    {
+        try
+        {
+            var own = new HashSet<string>();
+            var infra = new HashSet<string>();
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                IPInterfaceProperties props;
+                try { props = nic.GetIPProperties(); } catch { continue; }
+                foreach (var ua in props.UnicastAddresses)
+                {
+                    var s = NormalizeAddress(ua.Address);
+                    own.Add(s);
+                    infra.Add(s);
+                }
+                foreach (var gw in props.GatewayAddresses)
+                    infra.Add(NormalizeAddress(gw.Address));
+                foreach (var dns in props.DnsAddresses)
+                    infra.Add(NormalizeAddress(dns));
+            }
+            ownAddresses = own;
+            infrastructureAddresses = infra;
+        }
+        catch (Exception ex)
+        {
+            Log($"Allowlist refresh failed (keeping previous snapshot): {ex.Message}");
+        }
+
+        try
+        {
+            var entries = new List<(IPAddress Network, int PrefixLength)>();
+            var path = Path.Combine(AppContext.BaseDirectory, "allowlist.txt");
+            if (File.Exists(path))
+            {
+                foreach (var rawLine in File.ReadAllLines(path))
+                {
+                    var line = rawLine.Split('#')[0].Trim();
+                    if (line.Length == 0) continue;
+                    var parts = line.Split('/');
+                    if (!IPAddress.TryParse(parts[0].Trim(), out var network)) continue;
+                    if (network.IsIPv4MappedToIPv6) network = network.MapToIPv4();
+                    int maxPrefix = network.AddressFamily == AddressFamily.InterNetwork ? 32 : 128;
+                    int prefix = maxPrefix;
+                    if (parts.Length > 1 &&
+                        (!int.TryParse(parts[1].Trim(), out prefix) || prefix < 0 || prefix > maxPrefix))
+                        continue;
+                    entries.Add((network, prefix));
+                }
+            }
+            userAllowlist = entries;
+        }
+        catch (Exception ex)
+        {
+            Log($"allowlist.txt could not be read (keeping previous entries): {ex.Message}");
+        }
+    }
+
+    // Addresses that must never be auto-blocked, whatever the packet rate:
+    // loopback, private, CGNAT, link-local, multicast, broadcast, reserved /
+    // documentation / benchmarking ranges, IPv6 ULA/link-local/multicast,
+    // plus this host's own addresses, gateways, DNS servers, and any
+    // allowlist.txt entry. This also blunts source-spoofing: an attacker
+    // cannot get the gateway, DNS, LAN hosts, or listed servers banned.
+    private bool IsAllowlisted(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (IPAddress.IsLoopback(address)) return true;
+        if (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)) return true;
+        if (address.Equals(IPAddress.Broadcast)) return true;
+        if (infrastructureAddresses.Contains(NormalizeAddress(address))) return true;
+
+        var bytes = address.GetAddressBytes();
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            int a = bytes[0], b = bytes[1];
+            if (a == 0) return true;                                   // 0.0.0.0/8 "this host"
+            if (a == 10) return true;                                  // private
+            if (a == 100 && b >= 64 && b <= 127) return true;          // 100.64.0.0/10 CGNAT
+            if (a == 127) return true;                                 // loopback
+            if (a == 169 && b == 254) return true;                     // link-local
+            if (a == 172 && b >= 16 && b <= 31) return true;           // private
+            if (a == 192 && b == 0 && (bytes[2] == 0 || bytes[2] == 2)) return true; // 192.0.0.0/24 + TEST-NET-1
+            if (a == 192 && b == 168) return true;                     // private
+            if (a == 198 && (b == 18 || b == 19)) return true;         // benchmarking
+            if (a == 198 && b == 51 && bytes[2] == 100) return true;   // TEST-NET-2 198.51.100.0/24
+            if (a == 203 && b == 0 && bytes[2] == 113) return true;    // TEST-NET-3 203.0.113.0/24
+            if (a >= 224) return true;                                 // multicast 224/4 + reserved 240/4
+        }
+        else if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (address.IsIPv6LinkLocal || address.IsIPv6Multicast) return true;
+            if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0) return true; // fec0::/10 site-local (deprecated)
+            if ((bytes[0] & 0xFE) == 0xFC) return true;                // fc00::/7 unique-local
+            if (bytes[0] == 0x20 && bytes[1] == 0x01 &&
+                bytes[2] == 0x0D && bytes[3] == 0xB8) return true;    // 2001:db8::/32 documentation
+            if (bytes[0] == 0xFF) return true;                         // multicast (belt and braces)
+        }
+        else
+        {
+            return true; // unknown family: never block what we don't understand
+        }
+
+        foreach (var (network, prefix) in userAllowlist)
+        {
+            if (network.AddressFamily != address.AddressFamily) continue;
+            var netBytes = network.GetAddressBytes();
+            int fullBytes = prefix / 8, remainingBits = prefix % 8;
+            bool match = true;
+            for (int i = 0; i < fullBytes && match; i++)
+                match = bytes[i] == netBytes[i];
+            if (match && remainingBits > 0)
+            {
+                int mask = 0xFF << (8 - remainingBits);
+                match = (bytes[fullBytes] & mask) == (netBytes[fullBytes] & mask);
+            }
+            if (match) return true;
+        }
+        return false;
+    }
+
     private void TryFirewallBlock(string ip)
     {
-        if (!IPAddress.TryParse(ip, out _)) return;
-        var ruleName = $"DDoSWatchdog_Block_{ip}";
-        RunHidden("netsh", $"advfirewall firewall add rule name=\"{ruleName}\" dir=in action=block remoteip={ip} enable=yes");
-        Log($"Auto‑blocked {ip} via Windows Firewall.");
+        if (!IPAddress.TryParse(ip, out var address)) return;
+        var normalized = NormalizeAddress(address);
+
+        if (IsAllowlisted(address))
+        {
+            Log($"Auto-block skipped for allowlisted address {normalized}.");
+            return;
+        }
+
+        // De-duplicate: one rule per IP. Re-triggering while blocked does not
+        // stack another rule and does not extend the expiry.
+        if (blockedUntilUtc.TryGetValue(normalized, out var existingExpiry) &&
+            existingExpiry > DateTime.UtcNow)
+        {
+            Log($"{normalized} is already auto-blocked until {existingExpiry.ToLocalTime():HH:mm:ss}; not adding a duplicate rule.");
+            return;
+        }
+
+        var ruleName = BlockRuleName(normalized);
+
+        // De-duplicate against rules already in Windows Firewall (e.g. a
+        // permanent rule left by an older version): adopt it into the expiry
+        // tracker instead of adding a second rule with the same name.
+        var (showExit, showOutput) = RunHiddenCapture("netsh",
+            $"advfirewall firewall show rule name=\"{ruleName}\"");
+        if (showExit == 0 && showOutput.Contains(ruleName))
+        {
+            blockedUntilUtc[normalized] = DateTime.UtcNow.AddMinutes(AUTO_BLOCK_EXPIRY_MINUTES);
+            Log($"Existing firewall rule for {normalized} adopted; it will be removed at {blockedUntilUtc[normalized].ToLocalTime():HH:mm:ss} unless unblocked sooner.");
+            return;
+        }
+
+        var (addExit, addOutput) = RunHiddenCapture("netsh",
+            $"advfirewall firewall add rule name=\"{ruleName}\" dir=in action=block remoteip={normalized} enable=yes");
+        if (addExit != 0)
+        {
+            Log($"Auto-block FAILED for {normalized} (netsh exit {addExit}): {addOutput.Trim()}");
+            return;
+        }
+
+        blockedUntilUtc[normalized] = DateTime.UtcNow.AddMinutes(AUTO_BLOCK_EXPIRY_MINUTES);
+        Log($"Auto-blocked {normalized} via Windows Firewall for {AUTO_BLOCK_EXPIRY_MINUTES} minutes (expires {blockedUntilUtc[normalized].ToLocalTime():HH:mm:ss}; use \"Unblock all auto-blocked IPs\" to remove sooner).");
+    }
+
+    // Remove one auto-block rule. Returns true when the rule is gone (or was
+    // already gone), so callers can drop it from the expiry tracker.
+    private bool UnblockIp(string ip, string reason)
+    {
+        var ruleName = BlockRuleName(ip);
+        var (exit, output) = RunHiddenCapture("netsh",
+            $"advfirewall firewall delete rule name=\"{ruleName}\"");
+        bool gone = exit == 0 ||
+                    output.IndexOf("No rules match", StringComparison.OrdinalIgnoreCase) >= 0;
+        if (gone)
+        {
+            blockedUntilUtc.TryRemove(ip, out _);
+            sustainedOverThreshold.Remove(ip);
+            Log($"Unblocked {ip} ({reason}).");
+        }
+        else
+        {
+            Log($"Unblock FAILED for {ip} ({reason}, netsh exit {exit}): {output.Trim()}");
+        }
+        return gone;
+    }
+
+    private void UnblockAllBlocks(string reason)
+    {
+        var ips = blockedUntilUtc.Keys.ToList();
+        if (ips.Count == 0)
+        {
+            Log($"Unblock requested ({reason}): no IPs are currently auto-blocked.");
+            return;
+        }
+        foreach (var ip in ips) UnblockIp(ip, reason);
+    }
+
+    // Expiry-timer tick: refresh allowlists, immediately unblock anything that
+    // has become allowlisted, and delete rules whose expiry has passed.
+    private void CleanupExpiredBlocks()
+    {
+        RefreshAllowlists();
+        var now = DateTime.UtcNow;
+        foreach (var kv in blockedUntilUtc.ToList())
+        {
+            if (IPAddress.TryParse(kv.Key, out var address) && IsAllowlisted(address))
+                UnblockIp(kv.Key, "address is allowlisted");
+            else if (kv.Value <= now)
+                UnblockIp(kv.Key, $"{AUTO_BLOCK_EXPIRY_MINUTES}-minute block expired");
+        }
+    }
+
+    // Startup sweep for permanent rules left by older versions / crashes.
+    // Runs on a background thread; only touches DDoSWatchdog_Block_* rules
+    // that this process is not currently tracking.
+    private void CleanupStaleBlockRules()
+    {
+        try
+        {
+            var (exit, output) = RunHiddenCapture("netsh",
+                "advfirewall firewall show rule name=all", timeoutMs: 30000);
+            if (exit != 0) return;
+            var names = new HashSet<string>(
+                Regex.Matches(output, @"DDoSWatchdog_Block_[^\s]+")
+                     .Select(m => m.Value.Trim()));
+            foreach (var name in names)
+            {
+                var ip = name.Substring("DDoSWatchdog_Block_".Length).Replace('_', ':');
+                if (blockedUntilUtc.ContainsKey(ip)) continue;
+                var (delExit, _) = RunHiddenCapture("netsh",
+                    $"advfirewall firewall delete rule name=\"{name}\"");
+                Log(delExit == 0
+                    ? $"Removed stale permanent auto-block rule {name} left by a previous run."
+                    : $"Could not remove stale auto-block rule {name} (netsh exit {delExit}); remove it manually in Windows Firewall.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"Stale auto-block rule sweep failed: {ex.Message}");
+        }
+    }
+
+    // Run a command capturing output + exit code (RunHidden discards both).
+    // Output is drained asynchronously so a chatty netsh cannot deadlock us.
+    private (int ExitCode, string Output) RunHiddenCapture(string exe, string args, int timeoutMs = 10000)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return (-1, "process did not start");
+            var stdout = p.StandardOutput.ReadToEndAsync();
+            var stderr = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(timeoutMs))
+            {
+                try { p.Kill(); } catch { }
+                return (-1, $"timed out after {timeoutMs} ms");
+            }
+            Task.WaitAll(new Task[] { stdout, stderr }, 2000);
+            var output = (stdout.IsCompletedSuccessfully ? stdout.Result : string.Empty) +
+                         (stderr.IsCompletedSuccessfully ? stderr.Result : string.Empty);
+            return (p.ExitCode, output);
+        }
+        catch (Exception ex)
+        {
+            return (-1, ex.Message);
+        }
     }
 
     private void RunHidden(string exe, string args)
@@ -786,6 +1153,7 @@ public class WatchdogForm : Form
 
     private void Log(string msg)
     {
+        if (!IsHandleCreated) return; // background sweep may log before the form exists
         var timestamp = DateTime.Now.ToString("HH:mm:ss.fff");
         var line = $"[{timestamp}] {msg}\r\n";
         
